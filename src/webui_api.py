@@ -13,7 +13,6 @@ cookie - never src/api.py's Bearer token, which is for external integrations
 """
 
 import asyncio
-import glob
 import json
 import logging
 import os
@@ -33,6 +32,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from src import event_frame_index
 from src.api import _apply_mode, _current_mode, _door_state, _set_manual_override
 from src.baseconfig import CONFIG, set_language, update_single_config_parameter
 from src.database import (
@@ -68,8 +68,9 @@ from src.server_ui.journeys import (
     _merge_adjacent_blocks_into_visits,
     _merge_and_cross_check_visits,
     _presence_direction_text,
-    _reolink_frame_index_for_date,
     _resolve_visit_block_ids,
+    _utc_str_to_local_naive,
+    forget_reolink_top1_name,
 )
 from src.server_ui.presence import (
     _day_glance_prey_counts,
@@ -95,6 +96,11 @@ _WEB_ASSETS_DIR = os.path.join(_WEB_DIST_DIR, "assets")
 _WEB_INDEX_HTML = os.path.join(_WEB_DIST_DIR, "index.html")
 
 webui_app = FastAPI(title="Kittyhack web UI (migrated pages)")
+
+# 26.12: routes that read many rows/files are plain "def", not "async def":
+# FastAPI then runs them in a worker thread. As "async def" without any
+# await, one slow page froze every other request (images, live view) of
+# this single process until it was done.
 
 # 08.10: process-wide lock for the retroactive model-review scan, same
 # reason as the Shiny original's _model_review_process_lock comment - a
@@ -276,7 +282,7 @@ def _serialize_events(
 
 
 @webui_app.get("/app-api/v1/chronology")
-async def get_chronology(date: str | None = None, _user: str = Depends(require_session)):
+def get_chronology(date: str | None = None, _user: str = Depends(require_session)):
     try:
         if date:
             local_date = datetime.strptime(date, "%Y-%m-%d").date()
@@ -304,7 +310,7 @@ async def get_chronology(date: str | None = None, _user: str = Depends(require_s
 
 
 @webui_app.get("/app-api/v1/chronology/recent")
-async def get_chronology_recent(limit: int = 50, _user: str = Depends(require_session)):
+def get_chronology_recent(limit: int = 50, _user: str = Depends(require_session)):
     """09.10, Sid ("page chats, en dessous des 4 chips des chats, les 50
     derniers événements... et on ne garde pas la page chronologie"): same
     row shape/serialization as /app-api/v1/chronology, just the N most
@@ -344,7 +350,7 @@ def _capture_json(sample: dict) -> dict:
 
 
 @webui_app.get("/app-api/v1/journey")
-async def get_journey(date: str | None = None, _user: str = Depends(require_session)):
+def get_journey(date: str | None = None, _user: str = Depends(require_session)):
     try:
         local_date = (
             datetime.strptime(date, "%Y-%m-%d").date()
@@ -439,39 +445,10 @@ def _list_event_frames(local_start: datetime, local_end: datetime) -> list[dict]
     """Dense "chatiere" (Reolink) frames within [local_start, local_end]
     (already padded by the caller), sorted oldest-first, each with its own
     detection boxes read back from the JSON sidecar _save_event_frame wrote
-    alongside it.
-
-    02.11, Sid ("chaque fois lent... 21 secondes... 17 secondes sur une
-    autre"): real, repeatable delay opening an event's detail view,
-    confirmed and measured directly - this function used to glob.glob()
-    the WHOLE EVENT_FRAMES_DIR (530k+ files and growing, every Reolink
-    frame ever captured across the full history) on every single call,
-    6.8s measured just for this step alone on a real request. Same root
-    cause, same fix as journeys.py's _reolink_frame_index_for_date (built
-    02.11 for the identity cross-check, never applied here even though
-    this is the OLDER, more frequently hit call site - every single open
-    of an event's photo/video view goes through this): glob per calendar
-    date actually spanned by [local_start, local_end] instead of the
-    whole directory - a given event's window almost always covers one
-    date, at most two across a midnight boundary."""
-    # 02.11: built on top of journeys.py's _reolink_frame_index_for_date -
-    # same per-date cache the identity cross-check already warms (forever
-    # for a closed/past date, 60s for today), so a repeated open of the
-    # SAME event (Sid: "même si j'ai déjà ouvert une fois") reuses it
-    # instead of re-globbing, on top of the date-scoping itself already
-    # cutting a cold call from ~7s to under 1s.
+    alongside it. File names come from the per-day index
+    (src/event_frame_index.py), never from listing EVENT_FRAMES_DIR."""
     results = []
-    dates_needed: set[str] = set()
-    d = local_start.date()
-    while d <= local_end.date():
-        dates_needed.add(d.strftime("%Y%m%d"))
-        d += timedelta(days=1)
-    candidates: list[tuple[datetime, str]] = []
-    for date_str in dates_needed:
-        candidates.extend(_reolink_frame_index_for_date(date_str))
-    for dt, filepath in candidates:
-        if not (local_start <= dt <= local_end):
-            continue
+    for dt, filepath in event_frame_index.frames_between(local_start, local_end):
         filename = os.path.basename(filepath)
         objects = []
         json_path = filepath[:-4] + ".json"
@@ -507,7 +484,6 @@ def _list_event_frames(local_start: datetime, local_end: datetime) -> list[dict]
                 "objects": objects,
             }
         )
-    results.sort(key=lambda r: r["ts"])
     return results
 
 
@@ -532,27 +508,13 @@ _MAX_EVENT_FRAME_GAP_S = 10.0
 _MAX_EVENT_FRAME_EXTRA_S = 300.0
 
 
-def _chatiere_frame_timestamps() -> list[datetime]:
-    """All chatiere frame timestamps on disk, sorted ascending."""
-    out = []
-    for filepath in glob.glob(os.path.join(EVENT_FRAMES_DIR, "chatiere_*.jpg")):
-        m = _EVENT_FRAME_RE.match(os.path.basename(filepath))
-        if not m:
-            continue
-        try:
-            out.append(datetime.strptime(m.group("date") + m.group("time"), "%Y%m%d%H%M%S"))
-        except ValueError:
-            continue
-    out.sort()
-    return out
-
-
 def _extended_event_frame_window(base_start: datetime, base_end: datetime) -> tuple[datetime, datetime]:
     """Widen [base_start, base_end] (the flap event's own span + the small
     fixed _EVENT_FRAME_PAD_S) outward through any chatière frames that keep
     arriving close together, so real continued capture past that pad isn't
     silently dropped. Stops at the first real gap (or the safety ceiling)."""
-    timestamps = _chatiere_frame_timestamps()
+    margin = timedelta(seconds=_MAX_EVENT_FRAME_EXTRA_S + _MAX_EVENT_FRAME_GAP_S)
+    timestamps = [dt for dt, __ in event_frame_index.frames_between(base_start - margin, base_end + margin)]
     if not timestamps:
         return base_start, base_end
 
@@ -584,7 +546,8 @@ async def get_watchdog_event_frame(filename: str, _user: str = Depends(require_s
     path = _safe_event_frame_path(filename)
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(path, media_type="image/jpeg")
+    # The name carries the capture time to the millisecond: never rewritten.
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 # 10.10, Sid ("il faut me donner les outils de correction/modification
@@ -667,6 +630,7 @@ async def post_reolink_add_detection(block_id: int, request: Request, _user: str
     idx = len(detections) - 1
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(detections, f)
+    forget_reolink_top1_name(json_path[:-5] + ".jpg")
 
     return JSONResponse({"idx": idx})
 
@@ -909,7 +873,7 @@ def _serialize_picture(row, cat_name_dict: dict, feedback: dict) -> dict:
 
 
 @webui_app.get("/app-api/v1/pictures")
-async def get_pictures(
+def get_pictures(
     date: str | None = None,
     page: int = 1,
     cats_only: bool = False,
@@ -976,7 +940,7 @@ from src.server_ui.journeys import _list_flap_events_for_date as _list_flap_even
 
 
 @webui_app.get("/app-api/v1/pictures/events")
-async def get_pictures_events(
+def get_pictures_events(
     date: str | None = None,
     cats_only: bool = False,
     mice_only: bool = False,
@@ -1485,8 +1449,7 @@ async def serve_live_view_page(_user: str = Depends(require_session)):
 
 def _format_frame_ts(created_at) -> str:
     try:
-        local_str = DateTimeUtil.get_local_date_from_utc_date(str(created_at))
-        ts = pd.to_datetime(local_str)
+        ts = _utc_str_to_local_naive(str(created_at), DateTimeUtil.get_timezone())
         return ts.strftime("%H:%M:%S.%f")[:-5]  # HH:MM:SS.d (one decimal)
     except Exception:
         return ""
@@ -1502,7 +1465,7 @@ def _format_frame_ts(created_at) -> str:
 # no stored timeline (a coarse one-line-per-comma-flag reconstruction from
 # the raw event_type column).
 @webui_app.get("/app-api/v1/events/{block_id}/timeline")
-async def get_event_timeline(block_id: int, _user: str = Depends(require_session)):
+def get_event_timeline(block_id: int, _user: str = Depends(require_session)):
     from src.event_timeline import (
         timeline_extract_latest_event,
         timeline_fallback_from_event_type,
@@ -1552,7 +1515,7 @@ async def get_event_timeline(block_id: int, _user: str = Depends(require_session
 # same formatting helpers, just merged across blocks and sorted by real
 # timestamp instead of by block.
 @webui_app.get("/app-api/v1/activity/recent")
-async def get_recent_activity(limit: int = 300, _user: str = Depends(require_session)):
+def get_recent_activity(limit: int = 300, _user: str = Depends(require_session)):
     from src.event_timeline import timeline_format_message, timeline_format_time
 
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
@@ -1600,7 +1563,7 @@ async def serve_activity_page(_user: str = Depends(require_session)):
 
 
 @webui_app.get("/app-api/v1/events/{block_id}")
-async def get_event(block_id: int, _user: str = Depends(require_session)):
+def get_event(block_id: int, _user: str = Depends(require_session)):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
     # 02.11: block_id may be a merged visit's primary block only (see
     # _resolve_visit_block_ids's docstring) - fetch every original block of
@@ -1967,7 +1930,7 @@ async def download_event_photo(block_id: int, pid: int, _user: str = Depends(req
 
 
 @webui_app.get("/app-api/v1/events/{block_id}/download-zip")
-async def download_event_zip(block_id: int, _user: str = Depends(require_session)):
+def download_event_zip(block_id: int, _user: str = Depends(require_session)):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
     # 02.11: same merged-visit resolution as get_event() - a zip "of this
     # event" should contain every original block's photos, not just the
@@ -2055,7 +2018,7 @@ async def post_presence_door(key: str, _user: str = Depends(require_session)):
 
 
 @webui_app.get("/app-api/v1/presence/cats")
-async def get_presence_cats(_user: str = Depends(require_session)):
+def get_presence_cats(_user: str = Depends(require_session)):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
     df_cats = CatsRepo.db_get_cats(database, ReturnDataCatDB.all)
     cats = []
@@ -2074,7 +2037,7 @@ async def get_presence_cats(_user: str = Depends(require_session)):
 
 
 @webui_app.get("/app-api/v1/presence/cats/{rfid}")
-async def get_presence_cat_detail(
+def get_presence_cat_detail(
     rfid: str, date: str | None = None, _user: str = Depends(require_session)
 ):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
@@ -2164,7 +2127,7 @@ _PRESENCE_EVENTS_FILTERS = {"in_out", "glances", "prey_blocked", "all"}
 
 
 @webui_app.get("/app-api/v1/presence/cats/{rfid}/events")
-async def get_presence_cat_events(
+def get_presence_cat_events(
     rfid: str, filter: str = "all", _user: str = Depends(require_session)
 ):
     if filter not in _PRESENCE_EVENTS_FILTERS:
@@ -2184,7 +2147,7 @@ _FR_DAY_ABBR = ["lu", "ma", "me", "je", "ve", "sa", "di"]
 
 
 @webui_app.get("/app-api/v1/presence/cats/{rfid}/monthly-prey")
-async def get_presence_cat_monthly_prey(rfid: str, _user: str = Depends(require_session)):
+def get_presence_cat_monthly_prey(rfid: str, _user: str = Depends(require_session)):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
     months = _monthly_prey_counts_for_rfid(database, rfid, months=6)
     total = sum(m["count"] for m in months)
@@ -2192,7 +2155,7 @@ async def get_presence_cat_monthly_prey(rfid: str, _user: str = Depends(require_
 
 
 @webui_app.get("/app-api/v1/presence/cats/{rfid}/weekly")
-async def get_presence_cat_weekly(
+def get_presence_cat_weekly(
     rfid: str, offset: int = 0, _user: str = Depends(require_session)
 ):
     database = CONFIG["KITTYHACK_DATABASE_PATH"]

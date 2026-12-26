@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchJson } from "../lib/api";
+import { useFramePreloader } from "../lib/useFramePreloader";
 
 interface DetectedObject {
   x: number;
@@ -73,6 +74,19 @@ function indexAtOrBefore(times: number[], target: number): number {
   return result;
 }
 
+const BUFFER_FRAMES = 6;
+
+// 26.12: shown over a panel while its current image is not there yet - no
+// box, no time, no drawing on a picture that is not the right one.
+function FrameNotice({ state }: { state: "loading" | "ok" | "error" }) {
+  if (state === "ok") return null;
+  return (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 text-sm text-white/70">
+      {state === "error" ? "Image indisponible" : "Chargement de l'image…"}
+    </div>
+  );
+}
+
 // 07.10, Sid ("avant j'avais la loupe et ça me donnait la vidéo et
 // maintenant j'ai juste un instantané... c'est important ça" / "la vidéo
 // complète avec une petite icône de film et... la version photo par photo
@@ -116,7 +130,6 @@ export default function EventModal({
   const [reolinkIndex, setReolinkIndex] = useState(0);
   const [reolinkPlaying, setReolinkPlaying] = useState(mode === "video");
   const [reolinkOverlayOn, setReolinkOverlayOn] = useState(true);
-  const reolinkPlayTimerRef = useRef<number | null>(null);
   const [activeObject, setActiveObject] = useState<DetectedObject | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -132,7 +145,6 @@ export default function EventModal({
   }, [message]);
   const [drawing, setDrawing] = useState(false);
   const [draft, setDraft] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
-  const playTimerRef = useRef<number | null>(null);
   const imgWrapRef = useRef<HTMLDivElement | null>(null);
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   // 10.10, Sid ("il faut me donner les outils de correction/modification
@@ -162,67 +174,79 @@ export default function EventModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [blockId]);
 
-  useEffect(() => {
-    if (!playing || !data || data.frames.length <= 1) return;
-    // 11.10 (round 2), Sid ("les cameras sont toujours extremement en
-    // decalage quand je regarde les videos"): the previous version just
-    // stepped the index by 1 every fixed 1000/fps ms - that targets the
-    // right TOTAL duration (fps was computed as (N-1)/real_span server-
-    // side), but real captures aren't evenly spaced (tight bursts, then
-    // gaps), so a frame from a dense burst got the same on-screen dwell
-    // time as one that was isolated by a multi-second gap. Driving
-    // playback from real elapsed time against each frame's own `ts`
-    // instead - this panel "holds" a frame until its actual next frame's
-    // real timestamp arrives, matching what was truly captured when.
-    const times = data.frames.map((f) => parseFrameTs(f.ts));
-    const total = data.frames.length;
-    const startWallMs = Date.now();
-    const startVideoSec = times[Math.min(index, total - 1)] ?? times[0];
-    const tickMs = 80;
-    playTimerRef.current = window.setInterval(() => {
-      const elapsed = startVideoSec + (Date.now() - startWallMs) / 1000;
-      const newIndex = indexAtOrBefore(times, elapsed);
-      if (newIndex >= total - 1) {
-        setIndex(total - 1);
-        setPlaying(false);
-        return;
-      }
-      setIndex(newIndex);
-    }, tickMs);
-    return () => {
-      if (playTimerRef.current) window.clearInterval(playTimerRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, data]);
+  const frameUrls = useMemo(() => (data?.frames ?? []).map((f) => f.thumb_url), [data]);
+  const reolinkUrls = useMemo(() => (data?.reolink_frames ?? []).map((f) => f.url), [data]);
+  const images = useFramePreloader(frameUrls, index);
+  const reolinkImages = useFramePreloader(reolinkUrls, reolinkIndex);
 
+  // 11.10 (round 2), Sid ("les cameras sont toujours extremement en
+  // decalage quand je regarde les videos"): playback is driven by real
+  // elapsed time against each frame's own `ts`, not by a fixed interval per
+  // frame - real captures aren't evenly spaced (tight bursts, then gaps),
+  // so each panel "holds" a frame until its next frame's real timestamp.
+  // 26.12: one loop for both panels. The clock only advances when every
+  // playing panel has the image it is about to show; otherwise both wait,
+  // so that a slow connection can't shift one against the other.
+  const clockRef = useRef<{ pi: number | null; reolink: number | null }>({ pi: null, reolink: null });
+  const indexRef = useRef({ pi: index, reolink: reolinkIndex });
+  indexRef.current = { pi: index, reolink: reolinkIndex };
   useEffect(() => {
-    if (!reolinkPlaying || !data || data.reolink_frames.length <= 1) return;
-    // Same real-time-driven approach as the main panel above, against this
-    // panel's own (far sparser) frame timestamps - keeps both panels
-    // genuinely aligned to the same real-world moment while playing
-    // together, without forcing a misleading frame-for-frame index sync
-    // (10.10's original concern - still avoided, this syncs by real time,
-    // not by index).
-    const times = data.reolink_frames.map((f) => parseFrameTs(f.ts));
-    const total = data.reolink_frames.length;
-    const startWallMs = Date.now();
-    const startVideoSec = times[Math.min(reolinkIndex, total - 1)] ?? times[0];
-    const tickMs = 80;
-    reolinkPlayTimerRef.current = window.setInterval(() => {
-      const elapsed = startVideoSec + (Date.now() - startWallMs) / 1000;
-      const newIndex = indexAtOrBefore(times, elapsed);
-      if (newIndex >= total - 1) {
-        setReolinkIndex(total - 1);
-        setReolinkPlaying(false);
+    if (!playing) clockRef.current.pi = null;
+    if (!reolinkPlaying) clockRef.current.reolink = null;
+    if (!data) return;
+    const panels = [
+      {
+        key: "pi" as const,
+        on: playing,
+        times: data.frames.map((f) => parseFrameTs(f.ts)),
+        isSettled: images.isSettled,
+        show: setIndex,
+        stop: () => setPlaying(false),
+      },
+      {
+        key: "reolink" as const,
+        on: reolinkPlaying,
+        times: data.reolink_frames.map((f) => parseFrameTs(f.ts)),
+        isSettled: reolinkImages.isSettled,
+        show: setReolinkIndex,
+        stop: () => setReolinkPlaying(false),
+      },
+    ].filter((p) => p.on && p.times.length > 1);
+    if (panels.length === 0) return;
+
+    for (const p of panels) clockRef.current[p.key] ??= p.times[indexRef.current[p.key]] ?? p.times[0];
+    let lastWallMs = Date.now();
+    // Once stopped for a missing image, a few frames are gathered before
+    // going on, instead of stopping again at each one.
+    let ahead = BUFFER_FRAMES;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      // Capped: a phone put to sleep must not come back minutes further on.
+      const dt = Math.min((now - lastWallMs) / 1000, 1);
+      lastWallMs = now;
+      const steps = panels.map((p) => {
+        const clock = (clockRef.current[p.key] ?? p.times[0]) + dt;
+        return { ...p, clock, target: indexAtOrBefore(p.times, clock) };
+      });
+      const canShow = steps.every((p) => {
+        for (let i = p.target; i <= Math.min(p.target + ahead, p.times.length - 1); i++) {
+          if (!p.isSettled(i)) return false;
+        }
+        return true;
+      });
+      if (!canShow) {
+        ahead = BUFFER_FRAMES;
         return;
       }
-      setReolinkIndex(newIndex);
-    }, tickMs);
-    return () => {
-      if (reolinkPlayTimerRef.current) window.clearInterval(reolinkPlayTimerRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reolinkPlaying, data]);
+      ahead = 0;
+      for (const p of steps) {
+        clockRef.current[p.key] = p.clock;
+        p.show(p.target);
+        if (p.target >= p.times.length - 1) p.stop();
+      }
+    }, 80);
+    return () => window.clearInterval(timer);
+  }, [playing, reolinkPlaying, data, images.isSettled, reolinkImages.isSettled]);
 
   const frame = data?.frames[index];
   const reolinkFrame = data?.reolink_frames[reolinkIndex];
@@ -449,7 +473,7 @@ export default function EventModal({
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
-    if (!drawing) return;
+    if (!drawing || images.state !== "ok") return;
     const p = pctFromEvent(e);
     dragStart.current = p;
     setDraft({ x: p.x, y: p.y, w: 0, h: 0 });
@@ -569,7 +593,7 @@ export default function EventModal({
   };
 
   const onReolinkPointerDown = (e: React.PointerEvent) => {
-    if (!reolinkDrawing) return;
+    if (!reolinkDrawing || reolinkImages.state !== "ok") return;
     const p = pctFromReolinkEvent(e);
     reolinkDragStart.current = p;
     setReolinkDraft({ x: p.x, y: p.y, w: 0, h: 0 });
@@ -692,8 +716,10 @@ export default function EventModal({
           )}
           {frame && (
             <>
-              <img src={frame.thumb_url} alt="" className="h-full w-full object-contain" />
+              <img src={frame.thumb_url} alt="" decoding="sync" className="h-full w-full object-contain" />
+              <FrameNotice state={images.state} />
               {overlayOn &&
+                images.state === "ok" &&
                 !data?.fallback_mode &&
                 frame.objects.map((obj) => {
                   // 07.10, Sid ("avant j'avais... vert quand c'était un chat
@@ -751,7 +777,7 @@ export default function EventModal({
                     </button>
                   );
                 })}
-              {frame.ts && (
+              {frame.ts && images.state === "ok" && (
                 <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[0.7rem] text-white/80">
                   {frame.ts}
                 </span>
@@ -896,8 +922,10 @@ export default function EventModal({
             >
               {reolinkFrame ? (
                 <>
-                  <img src={reolinkFrame.url} alt="" className="h-full w-full object-contain" />
+                  <img src={reolinkFrame.url} alt="" decoding="sync" className="h-full w-full object-contain" />
+                  <FrameNotice state={reolinkImages.state} />
                   {reolinkOverlayOn &&
+                    reolinkImages.state === "ok" &&
                     reolinkFrame.objects.map((obj) => {
                       const isPrey = obj.name.toLowerCase() === "prey" || obj.name.toLowerCase() === "beute";
                       const preyStrong = isPrey && obj.prob >= (data?.mouse_threshold ?? 50);
@@ -941,9 +969,11 @@ export default function EventModal({
                         </button>
                       );
                     })}
-                  <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[0.7rem] text-white/80">
-                    {reolinkFrame.ts}
-                  </span>
+                  {reolinkImages.state === "ok" && (
+                    <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[0.7rem] text-white/80">
+                      {reolinkFrame.ts}
+                    </span>
+                  )}
                   {reolinkDraft && (
                     <div
                       className="pointer-events-none absolute border-2 border-dashed border-white"

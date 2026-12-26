@@ -138,17 +138,15 @@ class TabRoutingMiddleware:
             # all, so a cold app start always requests bare "/" first -
             # which matched neither frozenset below and fell straight
             # through to Shiny (the only thing that still legitimately owns
-            # "/" itself). A real redirect to "/presence/" (the same home
-            # tab every other bit of this app already treats as default -
-            # BottomNav, the back-button fallback, TAB_ORDER) makes cold
-            # start land on the same page a normal in-app navigation to
-            # "Chats" does, instead of silently diverging only on first load.
+            # "/" itself). 26.12, Sid ("est-ce qu'il pourrait s'ouvrir
+            # directement sur la page live plutôt que sur chat?"): lands on
+            # Live, was "/presence/" until then.
             if scope["type"] == "http" and path == "/" and self.fastapi_app is not None:
                 await send(
                     {
                         "type": "http.response.start",
                         "status": 307,
-                        "headers": [(b"location", b"/presence/")],
+                        "headers": [(b"location", b"/live-view/")],
                     }
                 )
                 await send({"type": "http.response.body", "body": b""})

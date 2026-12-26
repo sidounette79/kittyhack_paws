@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -124,6 +125,7 @@ _ALL_VISITS_FETCH_LIMIT = 20000
 # untouched by this cache and stay exactly as fresh as before.
 _all_visits_cache: dict[str, tuple[float, pd.DataFrame]] = {}
 _ALL_VISITS_CACHE_TTL_S = 180.0
+_all_visits_lock = threading.Lock()
 
 
 def _resolve_all_visits_df(database: str) -> pd.DataFrame:
@@ -132,10 +134,17 @@ def _resolve_all_visits_df(database: str) -> pd.DataFrame:
     mouse_probability, ts_utc as a tz-aware UTC Timestamp) - the single
     source every presence stat function below filters from by rfid,
     instead of querying the database pre-filtered."""
-    cached = _all_visits_cache.get(database)
-    if cached is not None and (time.monotonic() - cached[0]) < _ALL_VISITS_CACHE_TTL_S:
+    # The API routes calling this run in worker threads: the first one
+    # computes, the others wait for its result instead of repeating it.
+    with _all_visits_lock:
+        cached = _all_visits_cache.get(database)
+        if cached is None or (time.monotonic() - cached[0]) >= _ALL_VISITS_CACHE_TTL_S:
+            cached = (time.monotonic(), _compute_all_visits_df(database))
+            _all_visits_cache[database] = cached
         return cached[1]
 
+
+def _compute_all_visits_df(database: str) -> pd.DataFrame:
     tz = ZoneInfo(CONFIG["TIMEZONE"])
     raw = _list_recent_flap_events(_ALL_VISITS_FETCH_LIMIT)
     cat_name_dict = CatsRepo.get_cat_name_rfid_dict(database)
@@ -163,8 +172,6 @@ def _resolve_all_visits_df(database: str) -> pd.DataFrame:
                 }
             )
         result = pd.DataFrame(rows, columns=columns)
-
-    _all_visits_cache[database] = (time.monotonic(), result)
     return result
 
 

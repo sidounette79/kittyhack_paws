@@ -27,6 +27,7 @@ Run as a second process alongside app.py (see compose.yaml).
 import json
 import logging
 from collections import Counter
+from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 import os
 import re
@@ -51,6 +52,7 @@ from tflite_runtime.interpreter import Interpreter
 # poll.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+from src import event_frame_index
 from src.api import create_token
 from src.baseconfig import CONFIG, load_config
 from src.mqtt import MQTTConfig
@@ -1055,6 +1057,7 @@ def _save_event_frame(cam_name: str, frame: np.ndarray, detections: list[dict], 
             f.write(buf.tobytes())
         with open(os.path.join(EVENT_FRAMES_DIR, filename[:-4] + ".json"), "w", encoding="utf-8") as f:
             json.dump(detections, f)
+        event_frame_index.append_frame(filename)
     except Exception as e:
         log.warning("[%s] Could not save event frame: %s", cam_name, e)
 
@@ -1075,22 +1078,28 @@ def _purge_excess_event_frames() -> None:
     enough for an hourly check but not for a per-frame one, and the real
     count today (530k+) is still well under Kittyflap's own real deployed
     cap (2 500 000, confirmed via config.ini - NOT the 6000 schema
-    default), so this won't actually delete anything for a long while."""
+    default), so this won't actually delete anything for a long while.
+
+    26.12: the same full listing also (re)builds the per-day index the web
+    UI reads instead of listing the directory itself - see
+    src/event_frame_index.py."""
     try:
         max_count = int(CONFIG.get("MAX_PHOTOS_COUNT", 6000) or 6000)
-        if max_count <= 0:
-            return
+        scan_started_at = datetime.now()
         entries = []
         with os.scandir(EVENT_FRAMES_DIR) as it:
             for entry in it:
                 m = _EVENT_FRAME_RE.match(entry.name)
                 if m:
                     entries.append((m.group("date") + m.group("time") + m.group("ms"), entry.name))
-        excess = len(entries) - max_count
+        entries.sort(key=lambda e: e[0])
+        excess = len(entries) - max_count if max_count > 0 else 0
+        # Indexed before the oldest files are removed: the index must never
+        # keep pointing at frames that no longer exist.
+        event_frame_index.rebuild([name for _, name in entries[max(0, excess):]], scan_started_at)
         if excess <= 0:
             log.info("[EVENT_FRAMES] %d frames, cap %d - nothing to purge.", len(entries), max_count)
             return
-        entries.sort(key=lambda e: e[0])
         log.info("[EVENT_FRAMES] %d frames over cap %d (%d total) - purging oldest.", excess, max_count, len(entries))
         removed = 0
         for _, name in entries[:excess]:

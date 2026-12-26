@@ -20,7 +20,8 @@ import os
 import re
 import time
 import asyncio
-from datetime import datetime, timedelta
+from bisect import bisect_left, bisect_right
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -28,6 +29,7 @@ import requests
 from faicons import icon_svg
 from shiny import reactive, render, ui
 
+from src import event_frame_index
 from src.baseconfig import CONFIG, set_language
 from src.database import CatsRepo, DatabaseCore
 from src.server_ui.event_modal import btn_show_event, show_event_server
@@ -172,6 +174,68 @@ def _local_day_utc_range(local_date) -> tuple[str, str]:
     return date_start_utc, date_end_utc
 
 
+def _utc_str_to_local_naive(utc_str: str, tz: ZoneInfo) -> datetime:
+    """events.created_at (UTC, with or without decimals / "+00:00") as a
+    naive local datetime, truncated to 1/10000 s - same value as
+    pd.to_datetime(DateTimeUtil.get_local_date_from_utc_date(...)), which
+    cost ~1ms per block: 11s for the 5000 blocks one detail view used to
+    read, all of it with the whole web server blocked."""
+    s = utc_str.strip()
+    if s.endswith("+00:00"):
+        s = s[:-6]
+    elif s.endswith("Z"):
+        s = s[:-1]
+    date_part, _sep, frac = s.partition(".")
+    dt = datetime.strptime(date_part, "%Y-%m-%d %H:%M:%S")
+    micros = int((frac + "0000")[:4]) * 100 if frac else 0
+    return dt.replace(microsecond=micros, tzinfo=timezone.utc).astimezone(tz).replace(tzinfo=None)
+
+
+def _flap_event_rows(df: pd.DataFrame, has_rfid_is_real: bool) -> list[dict]:
+    """One dict per motion block, from the shared SELECT of
+    _list_flap_events_for_date / _list_recent_flap_events."""
+    tz = DateTimeUtil.get_timezone()
+    events = []
+    for row in df.to_dict("records"):
+        try:
+            dt = _utc_str_to_local_naive(row["created_at"], tz)
+            started_at = _utc_str_to_local_naive(row["started_at"], tz)
+        except Exception:
+            continue
+        rfid_is_real_val = row["rfid_is_real"] if has_rfid_is_real else None
+        mouse_prob_val = row["mouse_probability"]
+        events.append(
+            {
+                "block_id": int(row["block_id"]),
+                "first_id": int(row["first_id"]),
+                "dt": dt,
+                "started_at": started_at,
+                "event_type": row["event_type"],
+                "rfid": row["rfid"],
+                # None = unknown provenance (pre-migration row), True = real
+                # chip read, False = video-only guess.
+                "rfid_is_real": (
+                    None if rfid_is_real_val is None or pd.isna(rfid_is_real_val)
+                    else bool(rfid_is_real_val)
+                ),
+                # 09.10, Sid ("l'icône souris pour chronologie et parcours"):
+                # highest mouse_probability of any photo in this block - a
+                # NULL/NaN column (no detection ran, or the row predates it)
+                # reads back as 0.0 here, same guard as _serialize_picture's.
+                "mouse_probability": (
+                    0.0 if mouse_prob_val is None or pd.isna(mouse_prob_val)
+                    else float(mouse_prob_val)
+                ),
+                # 02.11, Sid ("ça me dédouble les événements"): raw frame count
+                # for this block, used by _merge_adjacent_blocks_into_visits()
+                # below to weight identity votes when pooling several blocks
+                # of the same real visit together.
+                "n_rows": int(row["n_rows"]) if not pd.isna(row["n_rows"]) else 1,
+            }
+        )
+    return events
+
+
 def _list_flap_events_for_date(
     date_start_utc: str,
     date_end_utc: str,
@@ -225,56 +289,17 @@ def _list_flap_events_for_date(
         logging.error(f"[JOURNEY] Failed to query flap events: {e}")
         return []
 
-    events = []
-    for __, row in df.iterrows():
-        try:
-            local_str = DateTimeUtil.get_local_date_from_utc_date(row["created_at"])
-            dt = pd.to_datetime(local_str).to_pydatetime().replace(tzinfo=None)
-            started_local_str = DateTimeUtil.get_local_date_from_utc_date(row["started_at"])
-            started_at = pd.to_datetime(started_local_str).to_pydatetime().replace(tzinfo=None)
-        except Exception:
-            continue
-        rfid_is_real_val = row["rfid_is_real"] if has_rfid_is_real else None
-        mouse_prob_val = row["mouse_probability"]
-        events.append(
-            {
-                "block_id": int(row["block_id"]),
-                "first_id": int(row["first_id"]),
-                "dt": dt,
-                "started_at": started_at,
-                "event_type": row["event_type"],
-                "rfid": row["rfid"],
-                # None = unknown provenance (pre-migration row), True = real
-                # chip read, False = video-only guess.
-                "rfid_is_real": (
-                    None if rfid_is_real_val is None or pd.isna(rfid_is_real_val)
-                    else bool(rfid_is_real_val)
-                ),
-                # 09.10, Sid ("l'icône souris pour chronologie et parcours"):
-                # highest mouse_probability of any photo in this block - a
-                # NULL/NaN column (no detection ran, or the row predates it)
-                # reads back as 0.0 here, same guard as _serialize_picture's.
-                "mouse_probability": (
-                    0.0 if mouse_prob_val is None or pd.isna(mouse_prob_val)
-                    else float(mouse_prob_val)
-                ),
-                # 02.11, Sid ("ça me dédouble les événements"): raw frame count
-                # for this block, used by _merge_adjacent_blocks_into_visits()
-                # below to weight identity votes when pooling several blocks
-                # of the same real visit together.
-                "n_rows": int(row["n_rows"]) if not pd.isna(row["n_rows"]) else 1,
-            }
-        )
-    return events
+    return _flap_event_rows(df, has_rfid_is_real)
 
 
-def _list_recent_flap_events(limit: int = 50) -> list[dict]:
+def _list_recent_flap_events(limit: int = 50, block_range: tuple[int, int] | None = None) -> list[dict]:
     """09.10, Sid ("finalement ca me fait une page en trop... page chats, en
     dessous des 4 chips des chats, les 50 derniers événements... et on ne
     garde pas la page chronologie"): the N most recent motion blocks across
     ALL days, not scoped to one calendar day - same row shape as
     _list_flap_events_for_date so _serialize_events() in webui_api.py works
-    unchanged on either."""
+    unchanged on either. `block_range` (first, last block_id, inclusive)
+    restricts it to these blocks - see _resolve_visit_block_ids."""
     database = CONFIG["KITTYHACK_DATABASE_PATH"]
     try:
         columns_info = DatabaseCore.read_column_info_from_database(database, "events")
@@ -285,12 +310,15 @@ def _list_recent_flap_events(limit: int = 50) -> list[dict]:
     has_rfid_is_real = "rfid_is_real" in column_names
     rfid_is_real_select = ", MAX(rfid_is_real) AS rfid_is_real" if has_rfid_is_real else ""
 
+    block_filter = (
+        f"block_id BETWEEN {int(block_range[0])} AND {int(block_range[1])}" if block_range else "block_id IS NOT NULL"
+    )
     stmt = f"""
         SELECT block_id, MIN(id) AS first_id, MIN(created_at) AS started_at,
                MAX(created_at) AS created_at, event_type, rfid,
                MAX(mouse_probability) AS mouse_probability, COUNT(*) AS n_rows{rfid_is_real_select}
         FROM events
-        WHERE block_id IS NOT NULL{deleted_filter}
+        WHERE {block_filter}{deleted_filter}
         GROUP BY block_id
         ORDER BY block_id DESC
         LIMIT {int(limit)}
@@ -301,37 +329,7 @@ def _list_recent_flap_events(limit: int = 50) -> list[dict]:
         logging.error(f"[JOURNEY] Failed to query recent flap events: {e}")
         return []
 
-    events = []
-    for __, row in df.iterrows():
-        try:
-            local_str = DateTimeUtil.get_local_date_from_utc_date(row["created_at"])
-            dt = pd.to_datetime(local_str).to_pydatetime().replace(tzinfo=None)
-            started_local_str = DateTimeUtil.get_local_date_from_utc_date(row["started_at"])
-            started_at = pd.to_datetime(started_local_str).to_pydatetime().replace(tzinfo=None)
-        except Exception:
-            continue
-        rfid_is_real_val = row["rfid_is_real"] if has_rfid_is_real else None
-        mouse_prob_val = row["mouse_probability"]
-        events.append(
-            {
-                "block_id": int(row["block_id"]),
-                "first_id": int(row["first_id"]),
-                "dt": dt,
-                "started_at": started_at,
-                "event_type": row["event_type"],
-                "rfid": row["rfid"],
-                "rfid_is_real": (
-                    None if rfid_is_real_val is None or pd.isna(rfid_is_real_val)
-                    else bool(rfid_is_real_val)
-                ),
-                "mouse_probability": (
-                    0.0 if mouse_prob_val is None or pd.isna(mouse_prob_val)
-                    else float(mouse_prob_val)
-                ),
-                "n_rows": int(row["n_rows"]) if not pd.isna(row["n_rows"]) else 1,
-            }
-        )
-    return events
+    return _flap_event_rows(df, has_rfid_is_real)
 
 
 # 02.11, Sid ("ça me dédouble les événements... Nala arrive, vient devant la
@@ -512,12 +510,7 @@ def _merge_adjacent_blocks_into_visits(
 # fusion+cross-check pour corriger ses propres stats (entrées/sorties,
 # temps dehors, dedans/dehors), mais webui_api.py importe DEPUIS
 # presence.py (pas l'inverse) - donc ce code vit ici, le module commun aux
-# deux, plutôt que dans webui_api.py. EVENT_FRAMES_DIR/_EVENT_FRAME_RE
-# dupliqués depuis webui_api.py (même raisonnement que leur propre
-# duplication depuis watchdog.py : modules indépendants, pas de dépendance
-# à créer juste pour deux constantes).
-EVENT_FRAMES_DIR = "/data/watchdog_event_frames"
-_EVENT_FRAME_RE = re.compile(r"^(?P<cam>[a-z_]+)_(?P<date>\d{8})_(?P<time>\d{6})_(?P<ms>\d{3})\.jpg$")
+# deux, plutôt que dans webui_api.py.
 _EVENT_FRAME_PAD_S = 15.0
 _REOLINK_MIN_FRAMES_FOR_OVERRIDE = 3
 # See _apply_reolink_cross_check's docstring - bounds the cold-cache cost
@@ -526,54 +519,17 @@ _REOLINK_MIN_FRAMES_FOR_OVERRIDE = 3
 # older than this (they keep their Kittyflap-only resolution).
 _REOLINK_CROSS_CHECK_MAX_AGE_DAYS = 3
 
-# even scoped to one date, glob.glob() over several thousand files measured
-# ~0.9s on real data - fine once, too slow once per visit per PAGE load
-# (chronology/journey/presence stats routinely touch dozens of visits).
-# Cached per date: a past/closed date's file list never changes once that
-# day is over, so it's cached forever (within this process's lifetime);
-# TODAY's is still actively growing, so it gets a short TTL instead of
-# indefinite caching. Capped at _REOLINK_INDEX_CACHE_MAX_DATES entries
-# (evict oldest) so repeatedly browsing many distinct historical dates
-# can't grow this without bound.
-_reolink_frame_index_cache: dict[str, tuple[float, list[tuple[datetime, str]]]] = {}
-_REOLINK_INDEX_CACHE_TTL_TODAY_S = 60.0
-_REOLINK_INDEX_CACHE_MAX_DATES = 30
+# 26.12: frame listings now come from src/event_frame_index.py (one small
+# text file per day, written by watchdog.py) instead of globbing
+# EVENT_FRAMES_DIR - glob always reads the whole 546k-file directory
+# whatever its pattern, 4-14s with the web server blocked.
 
-
-def _reolink_frame_index_for_date(date_str: str) -> list[tuple[datetime, str]]:
-    """(dt, filepath) for every chatiere_* frame on this local calendar date
-    (YYYYMMDD), filename parsing only - no file I/O beyond the directory
-    listing itself. EVENT_FRAMES_DIR holds every Reolink frame ever
-    captured (500k+ files across the full history) - glob.glob() scoped to
-    `chatiere_{date_str}_*.jpg` only touches that one day's files (a few
-    thousand, not half a million). That's fine for a single detail view
-    (opened once), but would be a severe regression if called once per
-    visit for a whole chronology/journey/presence-stats PAGE of visits -
-    which is exactly what _apply_reolink_cross_check does below."""
-    today_str = datetime.now(ZoneInfo(CONFIG["TIMEZONE"])).strftime("%Y%m%d")
-    cached = _reolink_frame_index_cache.get(date_str)
-    if cached is not None:
-        cached_at, index = cached
-        if date_str != today_str or (time.monotonic() - cached_at) < _REOLINK_INDEX_CACHE_TTL_TODAY_S:
-            return index
-
-    out = []
-    for filepath in glob.glob(os.path.join(EVENT_FRAMES_DIR, f"chatiere_{date_str}_*.jpg")):
-        filename = os.path.basename(filepath)
-        m = _EVENT_FRAME_RE.match(filename)
-        if not m:
-            continue
-        try:
-            dt = datetime.strptime(m.group("date") + m.group("time"), "%Y%m%d%H%M%S")
-        except ValueError:
-            continue
-        out.append((dt, filepath))
-
-    if len(_reolink_frame_index_cache) >= _REOLINK_INDEX_CACHE_MAX_DATES:
-        oldest_key = min(_reolink_frame_index_cache, key=lambda k: _reolink_frame_index_cache[k][0])
-        del _reolink_frame_index_cache[oldest_key]
-    _reolink_frame_index_cache[date_str] = (time.monotonic(), out)
-    return out
+# Parsed top-1 name per frame: the Chats/Parcours pages re-check the same
+# recent visits on every single load. A correction only adds "reviewed"/
+# "reviewed_as" to the sidecar, never changes this; a manually drawn
+# detection can, see forget_reolink_top1_name().
+_reolink_top1_cache: dict[str, str | None] = {}
+_REOLINK_TOP1_CACHE_MAX = 50000
 
 
 def _reolink_top1_name(filepath: str) -> str | None:
@@ -581,16 +537,24 @@ def _reolink_top1_name(filepath: str) -> str | None:
     JSON sidecar - only called for frames that actually fall inside some
     visit's time window (see _apply_reolink_cross_check), never for a
     whole day's worth of frames at once."""
+    if filepath in _reolink_top1_cache:
+        return _reolink_top1_cache[filepath]
     json_path = filepath[:-4] + ".json"
     try:
         with open(json_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
     except Exception:
         return None
-    if not raw:
-        return None
-    best = max(raw, key=lambda d: d.get("probability", 0))
-    return best.get("name") or None
+    best = max(raw, key=lambda d: d.get("probability", 0)) if raw else {}
+    name = best.get("name") or None
+    if len(_reolink_top1_cache) >= _REOLINK_TOP1_CACHE_MAX:
+        _reolink_top1_cache.clear()
+    _reolink_top1_cache[filepath] = name
+    return name
+
+
+def forget_reolink_top1_name(filepath: str) -> None:
+    _reolink_top1_cache.pop(filepath, None)
 
 
 def _apply_reolink_cross_check(visits: list[dict], cat_name_dict: dict) -> list[dict]:
@@ -601,14 +565,12 @@ def _apply_reolink_cross_check(visits: list[dict], cat_name_dict: dict) -> list[
     _REOLINK_MIN_FRAMES_FOR_OVERRIDE Reolink frames (too little evidence to
     trust over a real Kittyflap majority, however weak).
 
-    Builds the Reolink frame index ONCE per distinct calendar date actually
-    needed across all `visits` (not once per visit - see
-    _reolink_frame_index_for_date's docstring), then does the per-visit
-    windowing/tallying purely in memory.
+    Builds the Reolink frame list ONCE per distinct calendar date actually
+    needed across all `visits` (see src/event_frame_index.py), then does the
+    per-visit windowing/tallying in memory.
 
     Only considers visits within _REOLINK_CROSS_CHECK_MAX_AGE_DAYS: each
-    extra distinct calendar date touched costs one more
-    glob.glob() of a few thousand files (~1s, measured) on a cold cache -
+    visit costs one small json read per frame on a cold cache -
     presence.py's stat functions resolve ALL history (months, eventually
     years), and without this bound the cold cost grows without limit as
     more days accumulate (996 blocks/16 days measured 02.11 -> ~24s cold
@@ -638,18 +600,18 @@ def _apply_reolink_cross_check(visits: list[dict], cat_name_dict: dict) -> list[
 
     frame_index: list[tuple[datetime, str]] = []
     for date_str in dates_needed:
-        frame_index.extend(_reolink_frame_index_for_date(date_str))
+        frame_index.extend(event_frame_index.frames_for_date(date_str))
     frame_index.sort(key=lambda t: t[0])
+    frame_times = [t[0] for t in frame_index]
 
     name_to_rfid = {v: k for k, v in cat_name_dict.items()}
     for visit in candidates:
         start, end = windows[id(visit)]
         reo_tally: dict[str, int] = {}
-        for dt, filepath in frame_index:
-            if start <= dt <= end:
-                name = _reolink_top1_name(filepath)
-                if name:
-                    reo_tally[name] = reo_tally.get(name, 0) + 1
+        for __, filepath in frame_index[bisect_left(frame_times, start):bisect_right(frame_times, end)]:
+            name = _reolink_top1_name(filepath)
+            if name:
+                reo_tally[name] = reo_tally.get(name, 0) + 1
         reo_total = sum(reo_tally.values())
         if reo_total < _REOLINK_MIN_FRAMES_FOR_OVERRIDE:
             continue
@@ -687,7 +649,7 @@ def _merge_and_cross_check_visits(raw_events: list[dict], cat_name_dict: dict) -
     return _apply_reolink_cross_check(visits, cat_name_dict)
 
 
-def _resolve_visit_block_ids(block_id: int, search_limit: int = 5000) -> list[int]:
+def _resolve_visit_block_ids(block_id: int) -> list[int]:
     """02.11, Sid ("avant je voyais le clapet et le bout de queue qui
     montrait qu'il était bien rentré"): the frontend's event detail view
     (EventModal, GET /app-api/v1/events/{block_id}) only ever requests ONE
@@ -699,15 +661,28 @@ def _resolve_visit_block_ids(block_id: int, search_limit: int = 5000) -> list[in
     sequence, not the start. Resolves one original block_id back to every
     original block_id of the visit it belongs to, so callers can fetch
     photos/timeline for the whole visit instead of just its first fragment.
-    Falls back to [block_id] alone if it can't be found (older than
-    search_limit, or was never part of a merge)."""
-    raw = _list_recent_flap_events(search_limit)
-    merged = _merge_adjacent_blocks_into_visits(raw)
-    for visit in merged:
-        ids = visit.get("block_ids") or [visit["block_id"]]
-        if block_id in ids:
-            return ids
-    return [block_id]
+    Falls back to [block_id] alone if it can't be found.
+
+    26.12: only reads the neighbouring blocks (block_id grows with time),
+    not the last 5000 - 11s per opened video. The range is widened while the
+    visit reaches its edge and there are more blocks beyond it."""
+    radius = 50
+    previous_bounds = (None, None)
+    while True:
+        raw = _list_recent_flap_events(2 * radius + 1, (block_id - radius, block_id + radius))
+        for visit in _merge_adjacent_blocks_into_visits(raw):
+            ids = visit.get("block_ids") or [visit["block_id"]]
+            if block_id not in ids:
+                continue
+            bounds = (min(ev["block_id"] for ev in raw), max(ev["block_id"] for ev in raw))
+            may_continue = any(b in ids and b != prev for b, prev in zip(bounds, previous_bounds))
+            if not may_continue or radius >= 1600:
+                return ids
+            previous_bounds = bounds
+            break
+        else:
+            return [block_id]
+        radius *= 2
 
 
 def _correlate(events: list[dict], samples: list[dict]) -> list[dict]:
@@ -831,7 +806,10 @@ def _last_known_status_before(rfid: str, before_dt_local) -> str | None:
         database = CONFIG["KITTYHACK_DATABASE_PATH"]
         columns_info = DatabaseCore.read_column_info_from_database(database, "events")
         column_names = set(info[1] for info in (columns_info or []))
-        deleted_filter = " AND deleted != 1" if "deleted" in column_names else ""
+        # "= 0" and not "!= 1" (the column only ever holds 0 or 1): an
+        # inequality can't use idx_events_rfid_deleted_created_at to jump
+        # straight to the last row, 0.4s per call instead of ~0.
+        deleted_filter = " AND deleted = 0" if "deleted" in column_names else ""
         stmt = f"""
             SELECT event_type FROM events
             WHERE rfid = '{rfid.replace(chr(39), chr(39) + chr(39))}'
