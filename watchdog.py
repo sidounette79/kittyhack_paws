@@ -150,7 +150,7 @@ CHATIERE_REOLINK_TRIGGER_DURATION_S = 180.0
 # in frame.
 CHATIERE_BOOST_IDLE_DECAY_S = 20.0
 # 21.10, Sid: cadence du poll Reolink lui-même (voir le commentaire sur
-# CameraWatcher._last_reolink_poll) - 2s plutôt que l'ancien 8s hérité du
+# CameraWatcher._poll_reolink_ai) - 2s plutôt que l'ancien 8s hérité du
 # cycle idle, sans toucher à ce dernier (toujours utile pour
 # snapshot/inférence locale, plus coûteux).
 # 02.11, Sid ("pendant le passage du chat, y en a peu [de frames]"): ce
@@ -1499,7 +1499,6 @@ class CameraWatcher(threading.Thread):
         # (voir _reolink_dog_cat_detected) - son propre timer, découplé de
         # _poll_interval, pour tourner bien plus vite sans alourdir
         # l'inférence locale.
-        self._last_reolink_poll = 0.0
 
     def stop(self):
         self._stop.set()
@@ -1560,6 +1559,29 @@ class CameraWatcher(threading.Thread):
                     _wake_kittyflap_camera(self.api_token, CHATIERE_REOLINK_TRIGGER_DURATION_S)
             self._stop.wait(self._base_poll_interval)
 
+    def _poll_reolink_ai(self):
+        """21.10, Sid ("l'événement réel... commence à 8h20:14 - paws review
+        ne commence qu'à 08:20:20"): the camera's own dog/cat detection opens
+        the trigger window, on its own timer rather than the 8s idle one.
+
+        28.12: in its own thread. It used to run inside the frame loop, so
+        each time the camera took too long to answer (5s timeout, 75-300
+        times a day, mostly while a cat was there) no frame was read at all:
+        one image every 5s, and up to 67s late in software decode."""
+        while not self._stop.is_set():
+            started = time.monotonic()
+            detected = _reolink_dog_cat_detected(REOLINK_HTTP[self.cam_name])
+            if detected:
+                _extend_chatiere_trigger(CHATIERE_REOLINK_TRIGGER_DURATION_S)
+                # 08.10, Sid ("potentiellement cette de camera KF pour les
+                # cas ou PIR a un angle mort"): this camera's own Reolink AI
+                # backs up the internal flap camera too, not just its own
+                # local model.
+                _wake_kittyflap_camera(self.api_token, CHATIERE_REOLINK_TRIGGER_DURATION_S)
+            # No answer: the camera is already struggling, give it some air.
+            pause = 2.0 if detected is None else CHATIERE_REOLINK_POLL_INTERVAL_S - (time.monotonic() - started)
+            self._stop.wait(max(0.0, pause))
+
     def _run_continuous(self):
         # 21.10, Sid ("Y avait pas d'autres options que ça ?") - RÉACTIVÉ
         # avec l'isolation LD_LIBRARY_PATH (voir le commentaire complet
@@ -1569,6 +1591,8 @@ class CameraWatcher(threading.Thread):
         # logiciel cv2.VideoCapture existant, inchangé - jamais bloqué
         # sans caméra fonctionnelle.
         use_hw = self.cam_name == "chatiere"
+        if self.cam_name in REOLINK_HTTP:
+            threading.Thread(target=self._poll_reolink_ai, name=f"reolink-ai-{self.cam_name}", daemon=True).start()
         while not self._stop.is_set():
             hw_proc = None
             cap = None
@@ -1624,25 +1648,6 @@ class CameraWatcher(threading.Thread):
                     # own comment for why this matters.
                     frame_captured_wall = time.time() - (HW_STREAM_LATENCY_S if hw_proc is not None else 0.0)
                     now = time.monotonic()
-                    # 21.10, Sid ("l'événement réel... commence à 8h20:14 -
-                    # paws review ne commence qu'à 08:20:20"): ce poll
-                    # tournait auparavant à l'intérieur du gate
-                    # _poll_interval() ci-dessous (8s à l'idle) - un passage
-                    # vu par Reolink avant le PIR restait invisible jusqu'à
-                    # 8s, coupant le tout début de l'événement. Pur GET HTTP
-                    # sur l'API caméra (pas de decode vidéo), sorti de ce
-                    # gate avec son propre timer (CHATIERE_REOLINK_POLL_
-                    # INTERVAL_S, 2s) pour ne plus dépendre de la cadence
-                    # snapshot/inférence.
-                    if self.cam_name in REOLINK_HTTP and now - self._last_reolink_poll >= CHATIERE_REOLINK_POLL_INTERVAL_S:
-                        self._last_reolink_poll = now
-                        if _reolink_dog_cat_detected(REOLINK_HTTP[self.cam_name]):
-                            _extend_chatiere_trigger(CHATIERE_REOLINK_TRIGGER_DURATION_S)
-                            # 08.10, Sid ("potentiellement cette de camera KF
-                            # pour les cas ou PIR a un angle mort"): this
-                            # camera's own Reolink AI backs up the internal
-                            # flap camera too, not just its own local model.
-                            _wake_kittyflap_camera(self.api_token, CHATIERE_REOLINK_TRIGGER_DURATION_S)
                     if now - last_poll < self._poll_interval():
                         continue
                     last_poll = now
