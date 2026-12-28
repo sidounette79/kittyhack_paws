@@ -76,13 +76,54 @@ function indexAtOrBefore(times: number[], target: number): number {
 
 const BUFFER_FRAMES = 6;
 
+// 28.12: how much of what the Reolink saw before the flap camera woke up is
+// played first. Its sequence can start minutes earlier (it also holds the
+// passage just before this one) - the rest stays reachable with its slider.
+const LEAD_IN_S = 10;
+
+type PanelKey = "pi" | "reolink";
+
+// Real times of both sequences, on one common scale in seconds. Handles a
+// passage over midnight ("23:59:58" then "00:00:03").
+function buildTimes(data: EventData | null): Record<PanelKey, number[]> {
+  const HALF_DAY = 43200;
+  let ref: number | null = null;
+  const unwrap = (list: { ts: string }[]) =>
+    list.map((f) => {
+      let t = parseFrameTs(f.ts);
+      if (ref !== null) {
+        if (t - ref > HALF_DAY) t -= 2 * HALF_DAY;
+        else if (ref - t > HALF_DAY) t += 2 * HALF_DAY;
+      }
+      ref = t;
+      return t;
+    });
+  const pi = unwrap(data?.frames ?? []);
+  ref = pi[0] ?? null;
+  return { pi, reolink: unwrap(data?.reolink_frames ?? []) };
+}
+
+// Where the video starts: at the flap camera's first image, or a little
+// before if the Reolink was already seeing something.
+function videoStart(t: Record<PanelKey, number[]>): number {
+  if (t.pi.length === 0) return t.reolink[0] ?? 0;
+  const lead = t.reolink.find((x) => x >= t.pi[0] - LEAD_IN_S);
+  return lead === undefined ? t.pi[0] : Math.min(lead, t.pi[0]);
+}
+
 // 26.12: shown over a panel while its current image is not there yet - no
 // box, no time, no drawing on a picture that is not the right one.
-function FrameNotice({ state }: { state: "loading" | "ok" | "error" }) {
-  if (state === "ok") return null;
+// 28.12: also while its camera has not started yet at the time shown by the
+// other one.
+function FrameNotice({ state, startsAt }: { state: "loading" | "ok" | "error"; startsAt: string | null }) {
+  if (state === "ok" && !startsAt) return null;
   return (
     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 text-sm text-white/70">
-      {state === "error" ? "Image indisponible" : "Chargement de l'image…"}
+      {startsAt
+        ? `Commence à ${startsAt.split(".")[0]}`
+        : state === "error"
+          ? "Image indisponible"
+          : "Chargement de l'image…"}
     </div>
   );
 }
@@ -119,16 +160,16 @@ export default function EventModal({
   // stays two small endpoints rather than one shared one.
   const [bulkTarget, setBulkTarget] = useState<"pi" | "reolink" | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
-  // 10.10, Sid ("deux vidéos côte à côte"): the Reolink comparison panel
-  // scrubs independently - its own dense capture cadence (set by
-  // watchdog.py's chatiere boost window) doesn't line up frame-for-frame
-  // with the flap camera's own, so a forced single-slider sync would just
-  // be misleading.
-  // 10.10, Sid ("kittyflap démarre toute seule, reolink pas"): starts
-  // playing together with the main panel instead (same `mode === "video"`
-  // condition), not paused-by-default anymore.
+  // 10.10, Sid ("deux vidéos côte à côte") / 28.12 ("corrige comme tu peux
+  // si tu y arrives" - ~35 s between the two cameras): both panels used to
+  // start on their own first image, although one camera often starts well
+  // before the other - that head start then stayed between them for the
+  // whole playback. They now share one clock: play/pause, slider and ⏮/⏭ of
+  // either panel bring the other one to the same real moment.
   const [reolinkIndex, setReolinkIndex] = useState(0);
-  const [reolinkPlaying, setReolinkPlaying] = useState(mode === "video");
+  // A panel whose camera has not started yet at the current moment (by more
+  // than a second - below that, its first image is close enough to show).
+  const [early, setEarly] = useState<Record<PanelKey, boolean>>({ pi: false, reolink: false });
   const [reolinkOverlayOn, setReolinkOverlayOn] = useState(true);
   const [activeObject, setActiveObject] = useState<DetectedObject | null>(null);
   const [busy, setBusy] = useState(false);
@@ -167,8 +208,9 @@ export default function EventModal({
         // SHOW_IMAGES_WITH_OVERLAY setting (+ fallback-mode safety), no
         // reason to still force it off in video mode specifically.
         setOverlayOn(d.overlay_initial);
-        setReolinkIndex(0);
-        setReolinkPlaying(mode === "video");
+        const t = buildTimes(d);
+        clockRef.current = mode === "video" ? videoStart(t) : (t.pi[0] ?? t.reolink[0] ?? 0);
+        showClock(t);
       })
       .catch(() => setMessage("Échec du chargement."));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -185,36 +227,35 @@ export default function EventModal({
   // frame - real captures aren't evenly spaced (tight bursts, then gaps),
   // so each panel "holds" a frame until its next frame's real timestamp.
   // 26.12: one loop for both panels. The clock only advances when every
-  // playing panel has the image it is about to show; otherwise both wait,
-  // so that a slow connection can't shift one against the other.
-  const clockRef = useRef<{ pi: number | null; reolink: number | null }>({ pi: null, reolink: null });
-  const indexRef = useRef({ pi: index, reolink: reolinkIndex });
-  indexRef.current = { pi: index, reolink: reolinkIndex };
-  useEffect(() => {
-    if (!playing) clockRef.current.pi = null;
-    if (!reolinkPlaying) clockRef.current.reolink = null;
-    if (!data) return;
-    const panels = [
-      {
-        key: "pi" as const,
-        on: playing,
-        times: data.frames.map((f) => parseFrameTs(f.ts)),
-        isSettled: images.isSettled,
-        show: setIndex,
-        stop: () => setPlaying(false),
-      },
-      {
-        key: "reolink" as const,
-        on: reolinkPlaying,
-        times: data.reolink_frames.map((f) => parseFrameTs(f.ts)),
-        isSettled: reolinkImages.isSettled,
-        show: setReolinkIndex,
-        stop: () => setReolinkPlaying(false),
-      },
-    ].filter((p) => p.on && p.times.length > 1);
-    if (panels.length === 0) return;
+  // panel has the image it is about to show; otherwise both wait, so that a
+  // slow connection can't shift one against the other.
+  const times = useMemo(() => buildTimes(data), [data]);
+  const clockRef = useRef(0);
 
-    for (const p of panels) clockRef.current[p.key] ??= p.times[indexRef.current[p.key]] ?? p.times[0];
+  // Brings the panels to the images of the current moment. `except` is a
+  // panel already placed by hand on an exact image, or one being corrected.
+  const showClock = (t: Record<PanelKey, number[]>, except: PanelKey[] = []) => {
+    const clock = clockRef.current;
+    const isEarly = (key: PanelKey) => t[key].length > 0 && clock < t[key][0] - 1;
+    if (!except.includes("pi")) setIndex(indexAtOrBefore(t.pi, clock));
+    if (!except.includes("reolink")) setReolinkIndex(indexAtOrBefore(t.reolink, clock));
+    setEarly((e) => {
+      const next = {
+        pi: !except.includes("pi") && isEarly("pi"),
+        reolink: !except.includes("reolink") && isEarly("reolink"),
+      };
+      return e.pi === next.pi && e.reolink === next.reolink ? e : next;
+    });
+  };
+
+  useEffect(() => {
+    if (!playing || !data) return;
+    const panels = [
+      { times: times.pi, isSettled: images.isSettled },
+      { times: times.reolink, isSettled: reolinkImages.isSettled },
+    ].filter((p) => p.times.length > 0);
+    const end = Math.max(...panels.map((p) => p.times[p.times.length - 1]));
+
     let lastWallMs = Date.now();
     // Once stopped for a missing image, a few frames are gathered before
     // going on, instead of stopping again at each one.
@@ -224,12 +265,10 @@ export default function EventModal({
       // Capped: a phone put to sleep must not come back minutes further on.
       const dt = Math.min((now - lastWallMs) / 1000, 1);
       lastWallMs = now;
-      const steps = panels.map((p) => {
-        const clock = (clockRef.current[p.key] ?? p.times[0]) + dt;
-        return { ...p, clock, target: indexAtOrBefore(p.times, clock) };
-      });
-      const canShow = steps.every((p) => {
-        for (let i = p.target; i <= Math.min(p.target + ahead, p.times.length - 1); i++) {
+      const clock = clockRef.current + dt;
+      const canShow = panels.every((p) => {
+        const target = indexAtOrBefore(p.times, clock);
+        for (let i = target; i <= Math.min(target + ahead, p.times.length - 1); i++) {
           if (!p.isSettled(i)) return false;
         }
         return true;
@@ -239,14 +278,46 @@ export default function EventModal({
         return;
       }
       ahead = 0;
-      for (const p of steps) {
-        clockRef.current[p.key] = p.clock;
-        p.show(p.target);
-        if (p.target >= p.times.length - 1) p.stop();
-      }
+      clockRef.current = clock;
+      showClock(times);
+      if (clock >= end) setPlaying(false);
     }, 80);
     return () => window.clearInterval(timer);
-  }, [playing, reolinkPlaying, data, images.isSettled, reolinkImages.isSettled]);
+  }, [playing, data, times, images.isSettled, reolinkImages.isSettled]);
+
+  const togglePlay = () => {
+    if (playing) {
+      setPlaying(false);
+      return;
+    }
+    // A correction in progress belongs to the image on screen.
+    setActiveObject(null);
+    setActiveReolinkObject(null);
+    setDrawing(false);
+    setDraft(null);
+    setReolinkDrawing(false);
+    setReolinkDraft(null);
+    if (clockRef.current >= Math.max(...times.pi, ...times.reolink)) clockRef.current = videoStart(times);
+    setPlaying(true);
+  };
+
+  // One image chosen by hand in a panel: the other one follows to the same
+  // moment, unless a correction is being made on it.
+  const showImage = (key: PanelKey, i: number) => {
+    setPlaying(false);
+    clockRef.current = times[key][i] ?? clockRef.current;
+    if (key === "pi") {
+      setIndex(i);
+      setActiveObject(null);
+    } else {
+      setReolinkIndex(i);
+      setActiveReolinkObject(null);
+    }
+    const except: PanelKey[] = [key];
+    if (key === "pi" && (activeReolinkObject || reolinkDrawing)) except.push("reolink");
+    if (key === "reolink" && (activeObject || drawing)) except.push("pi");
+    showClock(times, except);
+  };
 
   const frame = data?.frames[index];
   const reolinkFrame = data?.reolink_frames[reolinkIndex];
@@ -329,22 +400,9 @@ export default function EventModal({
     other: "#22c55e",
   };
 
-  const goPrev = () => {
-    setPlaying(false);
-    if (data) setIndex((i) => (i - 1 + data.frames.length) % data.frames.length);
-  };
-  const goNext = () => {
-    setPlaying(false);
-    if (data) setIndex((i) => (i + 1) % data.frames.length);
-  };
-
-  const reolinkGoPrev = () => {
-    setReolinkPlaying(false);
-    if (data) setReolinkIndex((i) => (i - 1 + data.reolink_frames.length) % data.reolink_frames.length);
-  };
-  const reolinkGoNext = () => {
-    setReolinkPlaying(false);
-    if (data) setReolinkIndex((i) => (i + 1) % data.reolink_frames.length);
+  const step = (key: PanelKey, by: 1 | -1) => {
+    const n = times[key].length;
+    if (n > 0) showImage(key, ((key === "pi" ? index : reolinkIndex) + by + n) % n);
   };
 
   const correct = async (
@@ -717,9 +775,10 @@ export default function EventModal({
           {frame && (
             <>
               <img src={frame.thumb_url} alt="" decoding="sync" className="h-full w-full object-contain" />
-              <FrameNotice state={images.state} />
+              <FrameNotice state={images.state} startsAt={early.pi ? frame.ts : null} />
               {overlayOn &&
                 images.state === "ok" &&
+                !early.pi &&
                 !data?.fallback_mode &&
                 frame.objects.map((obj) => {
                   // 07.10, Sid ("avant j'avais... vert quand c'était un chat
@@ -777,7 +836,7 @@ export default function EventModal({
                     </button>
                   );
                 })}
-              {frame.ts && images.state === "ok" && (
+              {frame.ts && images.state === "ok" && !early.pi && (
                 <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[0.7rem] text-white/80">
                   {frame.ts}
                 </span>
@@ -810,10 +869,7 @@ export default function EventModal({
                 min={0}
                 max={data.frames.length - 1}
                 value={index}
-                onChange={(e) => {
-                  setPlaying(false);
-                  setIndex(Number(e.target.value));
-                }}
+                onChange={(e) => showImage("pi", Number(e.target.value))}
                 className="w-full accent-white"
               />
               <div className="relative mt-1.5 h-[14px]">
@@ -841,17 +897,17 @@ export default function EventModal({
             </div>
           )}
           <div className="flex items-center justify-center gap-1 border-t border-white/10 p-2">
-            <button onClick={goPrev} disabled={!data || data.frames.length <= 1} className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30">
+            <button onClick={() => step("pi", -1)} disabled={!data || data.frames.length <= 1} className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30">
               ⏮
             </button>
             <button
-              onClick={() => setPlaying((p) => !p)}
+              onClick={togglePlay}
               disabled={!data || data.frames.length <= 1}
               className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30"
             >
               {playing ? "⏸" : "▶️"}
             </button>
-            <button onClick={goNext} disabled={!data || data.frames.length <= 1} className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30">
+            <button onClick={() => step("pi", 1)} disabled={!data || data.frames.length <= 1} className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30">
               ⏭
             </button>
             <button
@@ -864,6 +920,7 @@ export default function EventModal({
             </button>
             <button
               onClick={() => {
+                if (early.pi) showImage("pi", 0);
                 setDrawing((d) => !d);
                 setDraft(null);
                 setActiveObject(null);
@@ -923,9 +980,10 @@ export default function EventModal({
               {reolinkFrame ? (
                 <>
                   <img src={reolinkFrame.url} alt="" decoding="sync" className="h-full w-full object-contain" />
-                  <FrameNotice state={reolinkImages.state} />
+                  <FrameNotice state={reolinkImages.state} startsAt={early.reolink ? reolinkFrame.ts : null} />
                   {reolinkOverlayOn &&
                     reolinkImages.state === "ok" &&
+                    !early.reolink &&
                     reolinkFrame.objects.map((obj) => {
                       const isPrey = obj.name.toLowerCase() === "prey" || obj.name.toLowerCase() === "beute";
                       const preyStrong = isPrey && obj.prob >= (data?.mouse_threshold ?? 50);
@@ -946,7 +1004,7 @@ export default function EventModal({
                           key={obj.idx}
                           onClick={() => {
                             if (reolinkDrawing) return;
-                            setReolinkPlaying(false);
+                            setPlaying(false);
                             setActiveReolinkObject(obj);
                             setMessage(null);
                           }}
@@ -969,7 +1027,7 @@ export default function EventModal({
                         </button>
                       );
                     })}
-                  {reolinkImages.state === "ok" && (
+                  {reolinkImages.state === "ok" && !early.reolink && (
                     <span className="absolute bottom-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[0.7rem] text-white/80">
                       {reolinkFrame.ts}
                     </span>
@@ -1000,10 +1058,7 @@ export default function EventModal({
                   min={0}
                   max={data.reolink_frames.length - 1}
                   value={reolinkIndex}
-                  onChange={(e) => {
-                    setReolinkPlaying(false);
-                    setReolinkIndex(Number(e.target.value));
-                  }}
+                  onChange={(e) => showImage("reolink", Number(e.target.value))}
                   className="w-full accent-white"
                 />
                 <div className="relative mt-1.5 h-[14px]">
@@ -1032,21 +1087,21 @@ export default function EventModal({
             )}
             <div className="flex items-center justify-center gap-1 border-t border-white/10 p-2">
               <button
-                onClick={reolinkGoPrev}
+                onClick={() => step("reolink", -1)}
                 disabled={data.reolink_frames.length <= 1}
                 className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30"
               >
                 ⏮
               </button>
               <button
-                onClick={() => setReolinkPlaying((p) => !p)}
+                onClick={togglePlay}
                 disabled={data.reolink_frames.length <= 1}
                 className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30"
               >
-                {reolinkPlaying ? "⏸" : "▶️"}
+                {playing ? "⏸" : "▶️"}
               </button>
               <button
-                onClick={reolinkGoNext}
+                onClick={() => step("reolink", 1)}
                 disabled={data.reolink_frames.length <= 1}
                 className="rounded-md bg-white/10 px-3 py-2 disabled:opacity-30"
               >
@@ -1061,10 +1116,11 @@ export default function EventModal({
               </button>
               <button
                 onClick={() => {
+                  if (early.reolink) showImage("reolink", 0);
                   setReolinkDrawing((d) => !d);
                   setReolinkDraft(null);
                   setActiveReolinkObject(null);
-                  setReolinkPlaying(false);
+                  setPlaying(false);
                 }}
                 disabled={!reolinkFrame}
                 className={`rounded-md px-3 py-2 text-sm disabled:opacity-30 ${reolinkDrawing ? "bg-white/30" : "bg-white/10"}`}

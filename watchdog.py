@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 from email.mime.text import MIMEText
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -240,15 +241,15 @@ CAMERAS = {
     # other cameras below) - much cheaper to decode, so the boost interval
     # can actually be reached in practice. Trade-off: slightly less sharp
     # per-frame identification, accepted knowingly over density.
-    "chatiere": "rtsp://admin:Dorothee79%25@192.168.178.121:554/h264Preview_01_sub",
+    "chatiere": "rtsp://192.168.178.121:554/h264Preview_01_sub",
     # 09.10, Sid ("elle était toujours en flux de qualité... tu peux la
     # descendre en basse qualité"): _01_sub (640x360), not _01_main
     # (2560x1440) - same reasoning as terrasse/entree's own sub-stream
     # switch above, just missed it when adding this one.
-    "chatiere_int": "rtsp://admin:Dorothee79%25@192.168.178.21:554/h264Preview_01_sub",
-    "terrasse": "rtsp://admin:Dorothee79%25@192.168.178.44:554/h264Preview_01_sub",
-    "jardin_japonais": "rtsp://admin:Dorothee79@192.168.178.138:554/h264Preview_01_main",
-    "entree": "rtsp://admin:Dorothee79%25@192.168.178.108:554/h264Preview_01_sub",
+    "chatiere_int": "rtsp://192.168.178.21:554/h264Preview_01_sub",
+    "terrasse": "rtsp://192.168.178.44:554/h264Preview_01_sub",
+    "jardin_japonais": "rtsp://192.168.178.138:554/h264Preview_01_main",
+    "entree": "rtsp://192.168.178.108:554/h264Preview_01_sub",
 }
 
 # 08.10, Sid ("peut-on se brancher au détecteur de mouvement de présence de
@@ -262,9 +263,7 @@ CAMERAS = {
 # per camera's own HTTP/HTTPS toggle in its Reolink app settings:
 #   - jardin_japonais, entree: plain HTTP on port 80.
 #   - terrasse, chatiere: HTTPS only (HTTP disabled), self-signed cert.
-# Password taken from the same RTSP credentials above (one real % in
-# "Dorothee79%25" decodes to a literal "%" in the password - matches what's
-# actually configured on the camera, confirmed working).
+# Credentials: see _apply_camera_credentials() below, never written here.
 #
 # 08.10, Sid: the original chatiere camera had no HTTP/HTTPS toggle at all
 # (RTSP+ONVIF only, confirmed by exhaustive port/protocol testing earlier
@@ -276,10 +275,10 @@ CAMERAS = {
 # entries, chatiere keeps self.detector (CAMERAS_WITH_DETECTION) and never
 # switches to _run_peripheral() - see CameraWatcher.run()'s dispatch.
 REOLINK_HTTP = {
-    "chatiere": {"host": "192.168.178.121", "https": True, "user": "admin", "password": "Dorothee79%"},
-    "terrasse": {"host": "192.168.178.44", "https": True, "user": "admin", "password": "Dorothee79%"},
-    "jardin_japonais": {"host": "192.168.178.138", "https": False, "user": "admin", "password": "Dorothee79"},
-    "entree": {"host": "192.168.178.108", "https": False, "user": "admin", "password": "Dorothee79%"},
+    "chatiere": {"host": "192.168.178.121", "https": True},
+    "terrasse": {"host": "192.168.178.44", "https": True},
+    "jardin_japonais": {"host": "192.168.178.138", "https": False},
+    "entree": {"host": "192.168.178.108", "https": False},
 }
 
 
@@ -415,6 +414,7 @@ MQTT_TOPIC_PREFIX = "kittyhack/watchdog"
 _PLACEHOLDER_SECRETS = {
     "mqtt": {"host": "", "port": 1883, "username": "", "password": ""},
     "smtp": {"host": "", "port": 465, "username": "", "password": "", "sender": "", "recipient": ""},
+    "cameras": {name: {"username": "", "password": ""} for name in CAMERAS},
 }
 
 
@@ -431,6 +431,21 @@ def _get_or_create_secrets() -> dict:
         SECRETS_FILE,
     )
     return _PLACEHOLDER_SECRETS
+
+
+def _apply_camera_credentials(camera_secrets: dict) -> None:
+    """28.12, Sid: camera passwords used to sit in CAMERAS/REOLINK_HTTP above,
+    in a public repo. They now come from SECRETS_FILE ("cameras") and are
+    added at startup. Plain password there - the RTSP URL is escaped here."""
+    for name, url in CAMERAS.items():
+        cred = camera_secrets.get(name) or {}
+        user, password = cred.get("username", ""), cred.get("password", "")
+        if not user or not password:
+            log.error("[%s] No camera credentials in %s - this camera will not connect.", name, SECRETS_FILE)
+        else:
+            CAMERAS[name] = url.replace("rtsp://", f"rtsp://{quote(user, safe='')}:{quote(password, safe='')}@", 1)
+        if name in REOLINK_HTTP:
+            REOLINK_HTTP[name].update(user=user, password=password)
 
 
 def send_email_alert(smtp_cfg: dict, source: str, probability: float) -> None:
@@ -701,6 +716,7 @@ class MouseDetector:
             self.kind, self.model_path, self.imgsz = kind, model_path, imgsz
             self.yolo, self._yolo_device, self.identity = yolo, yolo_device, identity
             self._loaded_yolo_model_id, self._loaded_identity_model_id = yolo_model_id, identity_model_id
+            self._warm_up()
             log.info("Loaded custom YOLO model for prey detection: %s (imgsz=%d, device=%s)",
                      self.model_path, self.imgsz, self._yolo_device)
         else:
@@ -729,6 +745,21 @@ class MouseDetector:
             self.boxes_idx, self.classes_idx, self.scores_idx = boxes_idx, classes_idx, scores_idx
             self._loaded_yolo_model_id, self._loaded_identity_model_id = yolo_model_id, identity_model_id
             log.info("Loaded default TFLite model for prey detection: %s", self.model_path)
+
+    def _warm_up(self):
+        """28.12: the real loading (compiling for the GPU) only happens on the
+        first inference - 10 to 16s per model, i.e. in the middle of the
+        first cat passage after each restart, which also stalled the camera
+        stream. One blank inference on each model gets it done beforehand."""
+        started = time.monotonic()
+        try:
+            self._run_yolo(np.zeros((HW_DECODE_HEIGHT, HW_DECODE_WIDTH, 3), dtype=np.uint8))
+            if self.identity is not None:
+                self.identity.identify_crop(np.zeros((224, 224, 3), dtype=np.uint8))
+        except Exception as e:
+            log.warning("Model warm-up failed, first detection will be slow: %s", e)
+            return
+        log.info("Models warmed up in %.1fs", time.monotonic() - started)
 
     def maybe_reload(self):
         """Call from the SAME thread that calls run() on this instance,
@@ -1357,15 +1388,35 @@ def _read_one_hw_frame(proc: subprocess.Popen, timeout_s: float) -> np.ndarray |
 # gst-launch, on ne fait que la jeter.
 HW_DECODE_MAX_DRAIN = 30
 
+# 28.12: what is left between the real scene and the moment its frame can be
+# read here (camera encoder + network + the decoder's 200ms buffer), measured
+# on the camera's own on-screen clock. Taken off the time a frame is saved
+# under, so that it lines up with the flap camera's own frames.
+HW_STREAM_LATENCY_S = 0.4
+
 
 def _read_hw_frame(proc: subprocess.Popen, timeout_s: float = 5.0) -> np.ndarray | None:
     """Reads one BGR24 frame, then drains any extra frames already sitting
     in the pipe so the frame actually returned is the freshest one
     available, not the oldest queued one. See HW_DECODE_MAX_DRAIN's comment
-    above for why this is needed."""
+    above for why this is needed.
+
+    28.12: a frame already waiting in the pipe was decoded while this thread
+    was busy elsewhere (inference, HTTP poll) and the decoder process stays
+    blocked on it - so the pipe looks empty right after reading it although
+    it is up to a whole loop old. The next one is the fresh one."""
+    try:
+        was_waiting = bool(select.select([proc.stdout], [], [], 0)[0])
+    except Exception:
+        return None
     frame = _read_one_hw_frame(proc, timeout_s)
     if frame is None:
         return None
+    if was_waiting and select.select([proc.stdout], [], [], 0.5)[0]:
+        newer = _read_one_hw_frame(proc, timeout_s)
+        if newer is None:
+            return None
+        frame = newer
     for _ in range(HW_DECODE_MAX_DRAIN):
         ready, _, _ = select.select([proc.stdout], [], [], 0)
         if not ready:
@@ -1555,7 +1606,7 @@ class CameraWatcher(threading.Thread):
                     # Reolink AI poll + YOLO inference below that can each
                     # take real time under load - see _save_event_frame's
                     # own comment for why this matters.
-                    frame_captured_wall = time.time()
+                    frame_captured_wall = time.time() - (HW_STREAM_LATENCY_S if hw_proc is not None else 0.0)
                     now = time.monotonic()
                     # 21.10, Sid ("l'événement réel... commence à 8h20:14 -
                     # paws review ne commence qu'à 08:20:20"): ce poll
@@ -1733,6 +1784,7 @@ def main():
 
     token = _get_or_create_token()
     secrets = _get_or_create_secrets()
+    _apply_camera_credentials(secrets.get("cameras", {}))
     mqtt_status = MqttStatus(secrets["mqtt"])
     # 08.10, Sid ("désactive le blocage via watchdog"): LockdownController
     # kept (not deleted) in case this is ever wanted back, but its .trigger

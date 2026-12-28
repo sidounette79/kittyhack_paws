@@ -44,3 +44,6 @@ htmlcov/
 # FUNMEDIA, deployed as static files, never committed).
 web/node_modules/
 web/dist/
+
+# 28.12: old copies of watchdog.py still contain camera passwords
+*.bak-*

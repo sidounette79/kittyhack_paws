@@ -50,12 +50,17 @@ def main() -> int:
     # prod ce soir, mais pas garanti sur un déploiement propre).
     Gst.Registry.get().scan_path("/usr/lib/x86_64-linux-gnu/gstreamer-1.0")
 
+    # 28.12: this camera never reorders its frames, but the decoder can't
+    # know that and kept about one second of them back "just in case" (then
+    # let them out in bursts). compliance=flexible shows each frame as soon
+    # as it is decoded - measured on the camera's own on-screen clock:
+    # 1.4s late before, 0.4s after.
     pipeline_str = (
         f'rtspsrc location="{rtsp_url}" latency=200 protocols=tcp '
         "! queue leaky=downstream max-size-buffers=10 "
         "! rtph264depay ! h264parse "
         "! queue leaky=downstream max-size-buffers=10 "
-        "! vah264dec "
+        "! vah264dec compliance=flexible "
         f"! video/x-raw,format=NV12,width={width},height={height} "
         "! appsink name=sink emit-signals=False sync=False max-buffers=1 drop=True"
     )

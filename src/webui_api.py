@@ -441,6 +441,23 @@ def _safe_event_frame_path(filename: str) -> str | None:
     return path
 
 
+# 28.12, Sid ("corrige comme tu peux si tu y arrives" - écart entre les deux
+# caméras) : jusqu'à cette date, le décodeur retenait les images et chaque
+# frame était enregistrée ~1,7 s après la scène qu'elle montre (mesuré sur
+# l'heure incrustée par la caméra, stable du 25.10 au 27.12). Corrigé à la
+# capture depuis (watchdog.py/hw_decoder_helper.py) ; ici, seule l'heure
+# affichée des anciennes frames est recalée, jamais les fichiers.
+_REOLINK_LATE_FROM = datetime(2026, 10, 22)
+_REOLINK_LATE_UNTIL = datetime(2026, 12, 28, 9, 7, 30)
+_REOLINK_LATE_BY = timedelta(seconds=1.7)
+
+
+def _real_frame_time(saved_at: datetime) -> datetime:
+    if _REOLINK_LATE_FROM <= saved_at < _REOLINK_LATE_UNTIL:
+        return saved_at - _REOLINK_LATE_BY
+    return saved_at
+
+
 def _list_event_frames(local_start: datetime, local_end: datetime) -> list[dict]:
     """Dense "chatiere" (Reolink) frames within [local_start, local_end]
     (already padded by the caller), sorted oldest-first, each with its own
@@ -478,7 +495,7 @@ def _list_event_frames(local_start: datetime, local_end: datetime) -> list[dict]
             pass
         results.append(
             {
-                "ts": dt.strftime("%H:%M:%S.%f")[:-5],
+                "ts": _real_frame_time(dt).strftime("%H:%M:%S.%f")[:-5],
                 "url": f"/watchdog-event-frame/{filename}",
                 "filename": filename,
                 "objects": objects,
