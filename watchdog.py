@@ -282,6 +282,13 @@ REOLINK_HTTP = {
 }
 
 
+# 28.12: one HTTPS connection kept open per camera instead of a new one for
+# every poll. At one poll every 0.5s the camera was doing a full TLS handshake
+# about twice a second, around the clock: its CPU sat at 70-90%, its API
+# answered "malloc failed", and its video stream froze ~25 times a day.
+_reolink_sessions: dict[str, requests.Session] = {}
+
+
 def _reolink_dog_cat_detected(cfg: dict) -> bool | None:
     """Poll this camera's own onboard AI state directly - True/False if we
     got a real answer, None on any error (treated as "no signal, don't
@@ -290,7 +297,10 @@ def _reolink_dog_cat_detected(cfg: dict) -> bool | None:
     scheme = "https" if cfg["https"] else "http"
     url = f"{scheme}://{cfg['host']}/api.cgi"
     try:
-        r = requests.get(
+        session = _reolink_sessions.get(cfg["host"])
+        if session is None:
+            session = _reolink_sessions[cfg["host"]] = requests.Session()
+        r = session.get(
             url,
             params={"cmd": "GetAiState", "channel": 0, "user": cfg["user"], "password": cfg["password"]},
             timeout=5,
@@ -301,6 +311,9 @@ def _reolink_dog_cat_detected(cfg: dict) -> bool | None:
         return bool(data[0]["value"]["dog_cat"]["alarm_state"])
     except Exception as e:
         log.debug("Reolink GetAiState failed for %s: %s", cfg["host"], e)
+        session = _reolink_sessions.pop(cfg["host"], None)
+        if session is not None:
+            session.close()
         return None
 
 

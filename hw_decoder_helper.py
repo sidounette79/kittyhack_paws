@@ -20,7 +20,9 @@ bout - IDENTIQUE à l'ancien protocole gst-launch-1.0+fdsink, donc
 _read_hw_frame côté watchdog.py n'a rien à changer.
 """
 
+import os
 import sys
+import time
 
 import cv2
 import gi
@@ -30,6 +32,28 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstApp", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gst, GstApp, GstVideo  # noqa: E402
+
+
+EVENTS_LOG = "/data/hw_decoder_events.log"
+EVENTS_LOG_MAX_BYTES = 1_000_000
+
+# 28.12: how long the stream may go silent before giving up and reconnecting
+# (which costs ~10s of images). Must stay under the 5s watchdog.py waits.
+MAX_SILENCE_S = 4.0
+
+
+def _log_event(text: str) -> None:
+    """28.12: watchdog.py discards this process's stderr, so the reason for a
+    lost stream was never visible anywhere. Never write the RTSP URL here -
+    it contains the camera password."""
+    try:
+        mode = "a"
+        if os.path.exists(EVENTS_LOG) and os.path.getsize(EVENTS_LOG) > EVENTS_LOG_MAX_BYTES:
+            mode = "w"
+        with open(EVENTS_LOG, mode, encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {text}\n")
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -78,6 +102,7 @@ def main() -> int:
     frame_bytes = width * height * 3
     rc = 0
     first_frame = True
+    started = time.monotonic()
     try:
         while True:
             # Surfaces real pipeline errors (RTSP drop, decode failure) fast
@@ -88,8 +113,10 @@ def main() -> int:
                 if msg.type == Gst.MessageType.ERROR:
                     err, debug = msg.parse_error()
                     print(f"pipeline error: {err} ({debug})", file=sys.stderr)
+                    _log_event(f"stopped: pipeline error {err.domain}/{err.code} after {time.monotonic() - started:.0f}s")
                 else:
                     print("pipeline EOS", file=sys.stderr)
+                    _log_event(f"stopped: camera closed the stream after {time.monotonic() - started:.0f}s")
                 break
 
             # 21.10, Sid - testé en direct : la toute première frame a mis
@@ -97,13 +124,26 @@ def main() -> int:
             # au-dessus d'un timeout de 2s qui faisait abandonner le script
             # avant même d'avoir essayé. Même budget que
             # HW_DECODE_STARTUP_TIMEOUT_S côté watchdog.py pour la première
-            # frame ; 2s ensuite suffit largement (le flux tourne déjà).
-            pull_timeout = (20 if first_frame else 2) * Gst.SECOND
-            sample = appsink.try_pull_sample(pull_timeout)
-            first_frame = False
+            # frame.
+            pull_started = time.monotonic()
+            sample = appsink.try_pull_sample(int((20 if first_frame else MAX_SILENCE_S) * Gst.SECOND))
+            waited = time.monotonic() - pull_started
             if sample is None:
                 print("no sample within timeout", file=sys.stderr)
+                msg = bus.timed_pop_filtered(0, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+                why = "nothing received"
+                if msg is not None:
+                    why = "camera closed the stream"
+                    if msg.type == Gst.MessageType.ERROR:
+                        err, _ = msg.parse_error()
+                        why = f"pipeline error {err.domain}/{err.code}"
+                _log_event(f"stopped: {why} for {waited:.1f}s, stream was {time.monotonic() - started:.0f}s old")
                 break
+            if first_frame:
+                _log_event(f"started, first frame after {waited:.1f}s")
+            elif waited > 1.0:
+                _log_event(f"silence of {waited:.1f}s, recovered")
+            first_frame = False
 
             buf = sample.get_buffer()
             caps = sample.get_caps()
