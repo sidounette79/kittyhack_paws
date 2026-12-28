@@ -38,8 +38,11 @@ EVENTS_LOG = "/data/hw_decoder_events.log"
 EVENTS_LOG_MAX_BYTES = 1_000_000
 
 # 28.12: how long the stream may go silent before giving up and reconnecting
-# (which costs ~10s of images). Must stay under the 5s watchdog.py waits.
-MAX_SILENCE_S = 4.0
+# (which costs 10-30s of images). Must stay under HW_READ_TIMEOUT_S in
+# watchdog.py. Software decode (cv2, which waits up to 30s) only lost this
+# same camera 6 times a day against 30 here with a 2s limit: most silences
+# end by themselves if we let them.
+MAX_SILENCE_S = 10.0
 
 
 def _log_event(text: str) -> None:

@@ -1291,6 +1291,9 @@ HW_DECODE_FRAME_BYTES = HW_DECODE_WIDTH * HW_DECODE_HEIGHT * 3
 # déploiement avec cette valeur - si ça échoue encore, le filet de
 # sécurité (repli logiciel) absorbe quand même, aucun risque.
 HW_DECODE_STARTUP_TIMEOUT_S = 20.0
+# Must stay above MAX_SILENCE_S in hw_decoder_helper.py, so that the helper
+# is the one to give up first and write down why.
+HW_READ_TIMEOUT_S = 12.0
 # gst-launch-1.0 a besoin d'un XDG_RUNTIME_DIR valide pour vah264dec
 # (sinon "XDG_RUNTIME_DIR is invalid or not set" au démarrage) - /tmp
 # est déjà monté noexec sur certains hôtes, mais ce dossier n'a besoin
@@ -1606,7 +1609,7 @@ class CameraWatcher(threading.Thread):
             try:
                 while not self._stop.is_set():
                     if hw_proc is not None:
-                        frame = _read_hw_frame(hw_proc)
+                        frame = _read_hw_frame(hw_proc, timeout_s=HW_READ_TIMEOUT_S)
                         ok = frame is not None
                     else:
                         _drain_stale_frames(cap)
